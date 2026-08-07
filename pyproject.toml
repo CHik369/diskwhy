@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "diskwhy"
+version = "0.2.0"
+description = "A read-only, developer-aware macOS storage analyzer"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+authors = [{ name = "DiskWhy contributors" }]
+keywords = ["macos", "storage", "analyzer", "developer-tools", "cli"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: System :: Systems Administration",
+]
+dependencies = ["rich>=13.9,<15"]
+
+[project.scripts]
+diskwhy = "diskwhy.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3", "ruff>=0.9"]
+mcp = ["mcp[cli]>=1.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/diskwhy"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/diskwhy", "tests", "README.md", "LICENSE", "SECURITY.md", "CONTRIBUTING.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

@@ -1,0 +1,1 @@
+"""Bundled storage knowledge base."""
