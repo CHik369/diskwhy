@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import plistlib
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from diskwhy.scanner import measure_path
+
+MIN_LEFTOVER_BYTES = 100 * 1024  # Skip empty macOS SIP container stubs (<100 KiB)
+_TEAM_PREFIX_RE = re.compile(r"^[A-Z0-9]{10}\.")
 
 
 @dataclass
@@ -135,17 +139,55 @@ def discover_apps(
     return results
 
 
+_GENERIC_SEGMENTS = {"app", "mac", "macos", "global", "prod", "client", "desktop", "helper", "pro"}
+
+
+def _normalize_group_container(name: str) -> str:
+    stripped = _TEAM_PREFIX_RE.sub("", name)
+    for prefix in ("groups.", "group."):
+        if stripped.startswith(prefix):
+            stripped = stripped.removeprefix(prefix)
+    return stripped
+
+
+def _is_apple_identifier(identifier: str) -> bool:
+    low = identifier.lower()
+    return (
+        "com.apple." in low
+        or low.startswith(("apple.", "systemgroup."))
+    )
+
+
+def _matches_installed(identifier: str, installed_lower: set[str]) -> bool:
+    low = identifier.lower()
+    if low in installed_lower:
+        return True
+    prefix = f"{low}."
+    if any(inst.startswith(prefix) or low.startswith(f"{inst}.") for inst in installed_lower):
+        return True
+    # Protect dual-bundle-ID apps (e.g. com.tdesktop.Telegram vs ru.keepcoder.Telegram)
+    tail = low.split(".")[-1]
+    if len(tail) >= 4 and tail not in _GENERIC_SEGMENTS:
+        installed_tails = {inst.split(".")[-1] for inst in installed_lower}
+        if tail in installed_tails:
+            return True
+    return False
+
+
 def find_leftover_data(
     *,
     home: Path | None = None,
     known_bundle_ids: set[str] | None = None,
+    min_bytes: int = MIN_LEFTOVER_BYTES,
 ) -> list[DiscoveredApp]:
     """Find data directories in ~/Library that belong to no installed app."""
     scan_home = home or Path.home()
     installed_ids = known_bundle_ids or set()
+    installed_lower = {item.lower() for item in installed_ids}
 
-    # Scan Containers for orphaned bundle IDs
     leftovers: list[DiscoveredApp] = []
+
+    # 1. Scan ~/Library/Containers for orphaned bundle IDs
     containers_dir = scan_home / "Library" / "Containers"
     if containers_dir.is_dir():
         try:
@@ -153,16 +195,44 @@ def find_leftover_data(
                 if not entry.is_dir():
                     continue
                 bundle_id = entry.name
-                if bundle_id in installed_ids:
+                if _is_apple_identifier(bundle_id):
                     continue
-                if bundle_id.startswith("com.apple."):
+                if _matches_installed(bundle_id, installed_lower):
                     continue
                 stats = measure_path(entry)
-                if stats.bytes_used > 0:
+                if stats.bytes_used >= min_bytes:
                     leftovers.append(DiscoveredApp(
                         bundle_id=bundle_id,
                         name=bundle_id.split(".")[-1] if "." in bundle_id else bundle_id,
                         app_path=Path("/Applications") / f"{bundle_id}.app",
+                        installed=False,
+                        data_paths=[(entry, stats.bytes_used)],
+                        total_bytes=stats.bytes_used,
+                    ))
+        except (PermissionError, OSError):
+            pass
+
+    # 2. Scan ~/Library/Group Containers for orphaned non-Apple groups
+    group_dir = scan_home / "Library" / "Group Containers"
+    if group_dir.is_dir():
+        try:
+            for entry in group_dir.iterdir():
+                if not entry.is_dir():
+                    continue
+                raw_name = entry.name
+                normalized = _normalize_group_container(raw_name)
+                if not normalized or "." not in normalized:
+                    continue
+                if _is_apple_identifier(normalized):
+                    continue
+                if _matches_installed(normalized, installed_lower):
+                    continue
+                stats = measure_path(entry)
+                if stats.bytes_used >= min_bytes:
+                    leftovers.append(DiscoveredApp(
+                        bundle_id=raw_name,
+                        name=normalized.split(".")[-1],
+                        app_path=Path("/Applications") / f"{normalized}.app",
                         installed=False,
                         data_paths=[(entry, stats.bytes_used)],
                         total_bytes=stats.bytes_used,

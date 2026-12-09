@@ -10,13 +10,13 @@ DiskWhy 是一个面向 macOS 用户的智能磁盘存储分析工具。
 
 ### 特性
 
-- **智能发现** — 自动扫描 `/Applications` 提取所有已安装应用及其数据目录，无需手动配置
-- **安全分级** — 三级风险分类（SAFE/REVIEW/PROTECTED），PROTECTED 数据绝不可操作
-- **已卸载检测** — 自动发现应用已卸载但数据仍残留的目录（如 Docker 卸了但 `~/.docker` 还在）
-- **安全删除** — `diskwhy trash` 移到废纸篓而非直接删除，用户可在 Finder 恢复
-- **进度反馈** — 实时进度条，不再傻等
+- **智能发现** — 自动扫描 `/Applications` 提取所有已安装应用及其数据目录，并识别已卸载应用的 `Containers` / `Group Containers` 残留（自动过滤 SIP 空壳）
+- **APFS 系统卷诊断** — 自动解析 `diskutil apfs list` 与系统更新快照，识别 `VM` 虚拟内存过高或 `MSUPrepareUpdate` 残留快照并给出重启释放建议
+- **安全分级与进程保护** — 三级风险分类（SAFE/REVIEW/PROTECTED），PROTECTED 绝不可操作，自动检测运行中进程与项目占用防误删
+- **一键批量安全清理** — `diskwhy clean --dry-run` 预览全部安全缓存、已卸载残留与非活跃旧版 Claude Code 二进制；支持白名单厂商命令（`uv`/`npm`/`pm2`/`brew`）
+- **项目产物 & 安装包清理** — 吸收 Mole 精华，支持 `diskwhy purge --dry-run`（自动跳过运行中进程占用的项目）与 `diskwhy installer --dry-run`（扫描 `.dmg`/`.pkg`/`.xip`/`.iso`）
+- **可恢复 + 可审计** — 所有文件删除均移到 macOS 废纸篓（SIP 容器自动安全清理 `Data/`），每次操作写入 `diskwhy history` 审计日志，并支持 `[whitelist]` 白名单保护
 - **MCP Server** — 可被 Claude Code、Cursor 等 AI 工具直接调用
-- **精简报告** — 默认只显示最重要的信息（66 行 vs 259 行详细模式）
 
 ### 安装
 
@@ -48,8 +48,23 @@ diskwhy --detail
 # 深度扫描（搜索 home 目录下的大文件）
 diskwhy --deep
 
-# 安全清理某个条目到废纸篓
-diskwhy trash <RULE_ID>
+# 安全清理某个条目（支持规则 ID、多个 ID、已卸载 Bundle ID 或 claude-versions）
+diskwhy trash <RULE_ID|BUNDLE_ID>
+
+# 一键安全清理预览 / 执行（全部 SAFE 缓存 + 已卸载残留 + Claude 旧版）
+diskwhy clean --dry-run
+diskwhy clean
+
+# 清理项目构建产物（自动跳过运行中进程占用的项目与白名单）
+diskwhy purge --dry-run
+diskwhy purge
+
+# 扫描并清理残留安装包（.dmg/.pkg/.xip/.iso）
+diskwhy installer --dry-run
+diskwhy installer
+
+# 查看历史清理记录与累计释放空间
+diskwhy history
 
 # 解释某个规则
 diskwhy --explain <RULE_ID>
@@ -119,6 +134,10 @@ DiskWhy  磁盘存储分析
 ```toml
 [display]
 min_size = "10MB"    # 隐藏小于此大小的条目
+
+[whitelist]
+ids = ["chrome-cache"]              # 永不自动清理的规则 ID / Bundle ID
+paths = ["~/www/GeetaAlphaArbit"]   # 永不清理的路径前缀（保护活跃项目）
 ```
 
 ### MCP Server 集成
@@ -153,8 +172,9 @@ diskwhy serve
 | `disk_summary` | 磁盘使用摘要 |
 | `disk_scan` | 完整扫描（JSON） |
 | `disk_explain` | 解释某个规则 |
-| `disk_trash` | 安全清理到废纸篓 |
+| `disk_trash` | 安全清理到废纸篓（支持规则 ID、已卸载 Bundle ID、旧版 Claude 与白名单厂商命令） |
 | `disk_top_cleanup` | Top 10 清理建议 |
+| `disk_history` | 查看清理历史与累计释放空间 |
 
 ### 开发
 

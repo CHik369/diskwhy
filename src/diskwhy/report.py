@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from diskwhy.models import ProjectArtifact, Recommendation, Risk, Rule, ScanResult
-from diskwhy.system_info import DiskInfo
+from diskwhy.system_info import APFSInfo, DiskInfo
+from diskwhy.trash import find_inactive_claude_versions
 
 try:
     from rich.console import Console
@@ -54,6 +55,7 @@ def scan_payload(
     disk: DiskInfo,
     artifacts: Iterable[ProjectArtifact] = (),
     snapshots: Iterable[str] = (),
+    apfs: APFSInfo | None = None,
 ) -> dict[str, Any]:
     result_list = list(results)
     artifact_list = list(artifacts)
@@ -64,7 +66,7 @@ def scan_payload(
         and item.rule.risk is not Risk.PROTECTED
         and item.rule.recommendation is not Recommendation.KEEP
     ]
-    return {
+    payload: dict[str, Any] = {
         "disk": {
             "total_bytes": disk.total,
             "used_bytes": disk.used,
@@ -77,6 +79,18 @@ def scan_payload(
         "project_artifacts": [item.to_dict() for item in artifact_list],
         "local_snapshots": list(snapshots),
     }
+    if apfs is not None:
+        payload["apfs"] = {
+            "vm_bytes": apfs.vm_bytes,
+            "preboot_bytes": apfs.preboot_bytes,
+            "system_bytes": apfs.system_bytes,
+            "data_bytes": apfs.data_bytes,
+            "recovery_bytes": apfs.recovery_bytes,
+            "free_bytes": apfs.free_bytes,
+            "has_pending_update_snapshot": apfs.has_pending_update_snapshot,
+            "warnings": apfs.warnings(),
+        }
+    return payload
 
 
 def print_json(payload: dict[str, Any]) -> None:
@@ -112,6 +126,8 @@ def print_scan_report(
     min_display_bytes: int = 0,
     discovered_apps: list | None = None,
     leftover_apps: list | None = None,
+    apfs: APFSInfo | None = None,
+    installers: list[tuple[Path, int]] | None = None,
     detail: bool = False,
 ) -> None:
     visible = [item for item in results if item.exists or show_missing]
@@ -166,7 +182,13 @@ def print_scan_report(
         item.stats.bytes_used for item in results
         if item.exists and item.rule.risk is Risk.PROTECTED
     )
-    recoverable = safe_bytes + leftover_bytes
+    container_leftover_bytes = sum(a.total_bytes for a in (leftover_apps or []))
+    inactive_claude = find_inactive_claude_versions()
+    claude_old_bytes = sum(size for _, size in inactive_claude)
+    installer_bytes = sum(size for _, size in (installers or []))
+    recoverable = (
+        safe_bytes + leftover_bytes + container_leftover_bytes + claude_old_bytes + installer_bytes
+    )
 
     # Disk usage bar
     bar_filled = int(disk.percent_used / 5)
@@ -201,6 +223,9 @@ def print_scan_report(
             f"  [red]●[/red] 受保护数据：[bold]{human_size(protected_bytes)}[/bold]"
             "（用户数据，不可删除）"
         )
+    if apfs is not None:
+        for warning in apfs.warnings():
+            console.print(f"  [cyan]ℹ[/cyan] {warning}")
     console.print()
 
     # === 已发现的应用数据（智能发现结果）===
@@ -306,13 +331,24 @@ def print_scan_report(
             "授予「完全磁盘访问权限」可获取更多信息。[/yellow]"
         )
 
-    _print_cleanup_suggestions(console, results, artifacts)
+    _print_cleanup_suggestions(
+        console,
+        results,
+        artifacts,
+        leftover_apps=leftover_apps,
+        inactive_claude=inactive_claude,
+        installers=installers,
+    )
 
 
 def _print_cleanup_suggestions(
     console: Console,
     results: list[ScanResult],
     artifacts: list[ProjectArtifact],
+    *,
+    leftover_apps: list | None = None,
+    inactive_claude: list[tuple[Path, int]] | None = None,
+    installers: list[tuple[Path, int]] | None = None,
 ) -> None:
     suggestions: list[tuple[int, str, str, str]] = []
 
@@ -332,6 +368,35 @@ def _print_cleanup_suggestions(
             action = item.rule.manual_action or f"diskwhy trash {item.rule.id}"
             suggestions.append((item.stats.bytes_used, item.rule.id, reason, action))
 
+    for app in leftover_apps or []:
+        if app.total_bytes > 0:
+            suggestions.append((
+                app.total_bytes,
+                app.bundle_id,
+                "已卸载应用沙盒残留，可安全清理",
+                f"diskwhy trash {app.bundle_id}",
+            ))
+
+    if inactive_claude:
+        old_bytes = sum(size for _, size in inactive_claude)
+        if old_bytes > 0:
+            suggestions.append((
+                old_bytes,
+                "claude-versions",
+                f"Claude Code {len(inactive_claude)} 个非活跃旧版本（自动保留当前版）",
+                "diskwhy trash claude-versions",
+            ))
+
+    if installers:
+        inst_bytes = sum(size for _, size in installers)
+        if inst_bytes > 0:
+            suggestions.append((
+                inst_bytes,
+                "installers",
+                f"残留安装包 {len(installers)} 个（.dmg/.pkg/.xip/.iso）",
+                "diskwhy installer --dry-run",
+            ))
+
     if not suggestions:
         return
 
@@ -343,7 +408,7 @@ def _print_cleanup_suggestions(
     for size, rule_id, reason, action in suggestions[:10]:
         total_recoverable += size
         console.print(
-            f"  [bold]{human_size(size):>10}[/bold]  {rule_id:<24} {reason}"
+            f"  [bold]{human_size(size):>10}[/bold]  {rule_id:<28} {reason}"
         )
         console.print(f"             [dim]{action}[/dim]")
 
@@ -351,8 +416,8 @@ def _print_cleanup_suggestions(
     if len(suggestions) > 10:
         console.print(f"  [dim]（还有 {len(suggestions) - 10} 项未显示）[/dim]")
     console.print(
-        "\n[dim]使用 diskwhy trash <ID> 将条目移到废纸篓（需确认），"
-        "或运行上方建议的 vendor 命令。[/dim]"
+        "\n[dim]使用 diskwhy clean --dry-run 预览一键安全清理，"
+        "或 diskwhy trash <ID/BundleID> 单项移到废纸篓。[/dim]"
     )
 
 

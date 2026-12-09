@@ -138,14 +138,20 @@ ARTIFACTS: dict[str, tuple[Risk, str]] = {
     ".next": (Risk.SAFE, "Recreate with the Next.js build or development command."),
     ".nuxt": (Risk.SAFE, "Recreate with the Nuxt build or development command."),
     ".turbo": (Risk.SAFE, "Recreate by running the Turborepo task again."),
+    ".vite": (Risk.SAFE, "Recreate by running Vite dev or build."),
+    ".parcel-cache": (Risk.SAFE, "Recreate by running Parcel."),
     ".pytest_cache": (Risk.SAFE, "Recreate by running pytest."),
     ".ruff_cache": (Risk.SAFE, "Recreate by running Ruff."),
+    ".mypy_cache": (Risk.SAFE, "Recreate by running mypy."),
     ".venv": (Risk.REVIEW, "Recreate from pyproject.toml, requirements.txt, or a lock file."),
     "target": (
         Risk.REVIEW,
         "For Rust projects, recreate with Cargo. Verify other target folders manually.",
     ),
 }
+
+INSTALLER_EXTENSIONS = {".dmg", ".pkg", ".mpkg", ".xip", ".iso"}
+DEFAULT_INSTALLER_DIRS = ("Downloads", "Desktop", "Documents")
 
 SKIP_DIRECTORIES = {".git", ".hg", ".svn", ".Trash", "Library"}
 LARGE_FILE_SKIP_DIRECTORIES = {".git", ".hg", ".svn", ".Trash"}
@@ -235,3 +241,44 @@ def find_large_files(
         except (PermissionError, FileNotFoundError, OSError):
             inaccessible += 1
     return sorted(found, key=lambda item: (-item[1], str(item[0]))), inaccessible
+
+
+def find_installers(
+    home: Path | None = None,
+    *,
+    directories: tuple[str, ...] = DEFAULT_INSTALLER_DIRS,
+    max_depth: int = 2,
+    logical: bool = False,
+) -> list[tuple[Path, int]]:
+    """Find leftover macOS installer files (.dmg, .pkg, .mpkg, .xip, .iso) in common user folders."""
+    scan_home = (home or Path.home()).expanduser().resolve()
+    found: list[tuple[Path, int]] = []
+
+    for rel_dir in directories:
+        root = scan_home / rel_dir
+        if not root.is_dir():
+            continue
+        stack: list[tuple[Path, int]] = [(root, 0)]
+        while stack:
+            current, depth = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if depth < max_depth and not entry.name.startswith("."):
+                                    stack.append((Path(entry.path), depth + 1))
+                            elif entry.is_file(follow_symlinks=False):
+                                suffix = Path(entry.name).suffix.lower()
+                                if suffix in INSTALLER_EXTENSIONS:
+                                    stat_result = entry.stat(follow_symlinks=False)
+                                    size = allocated_size(stat_result, logical)
+                                    found.append((Path(entry.path), size))
+                        except (PermissionError, FileNotFoundError, OSError):
+                            continue
+            except (PermissionError, FileNotFoundError, OSError):
+                continue
+
+    return sorted(found, key=lambda item: (-item[1], str(item[0])))

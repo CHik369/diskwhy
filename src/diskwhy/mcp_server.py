@@ -14,9 +14,19 @@ except ImportError as _err:
 from diskwhy.discover import discover_apps, find_leftover_data
 from diskwhy.report import human_size, scan_payload
 from diskwhy.rules import find_rules, load_rules
-from diskwhy.scanner import discover_project_artifacts, scan_rule, scan_rules
-from diskwhy.system_info import disk_info, local_snapshots
-from diskwhy.trash import TrashError, is_safe_to_trash, move_to_trash
+from diskwhy.scanner import discover_project_artifacts, find_installers, scan_rule, scan_rules
+from diskwhy.system_info import apfs_info, disk_info, local_snapshots
+from diskwhy.trash import (
+    SAFE_VENDOR_COMMANDS,
+    TrashError,
+    find_inactive_claude_versions,
+    is_safe_leftover_to_trash,
+    is_safe_to_trash,
+    load_history,
+    move_to_trash,
+    record_history,
+    run_vendor_cleanup,
+)
 
 server = MCPServer("DiskWhy")
 
@@ -30,7 +40,12 @@ def disk_summary() -> str:
     rules = load_rules()
     results = scan_rules(rules)
     disk = disk_info()
+    snapshots = local_snapshots()
+    apfs = apfs_info(snapshots=snapshots)
     apps = discover_apps()
+    installed_ids = {app.bundle_id for app in apps}
+    leftovers = find_leftover_data(known_bundle_ids=installed_ids)
+    inactive_claude = find_inactive_claude_versions()
 
     safe_bytes = sum(
         item.stats.bytes_used for item in results
@@ -49,17 +64,21 @@ def disk_summary() -> str:
         item.stats.bytes_used for item in results
         if item.exists and item.rule.risk.value == "PROTECTED"
     )
-    recoverable = safe_bytes + leftover_bytes
+    container_leftover_bytes = sum(a.total_bytes for a in leftovers)
+    claude_old_bytes = sum(size for _, size in inactive_claude)
+    recoverable = safe_bytes + leftover_bytes + container_leftover_bytes + claude_old_bytes
 
     lines = [
         f"磁盘状态：{human_size(disk.used)} / {human_size(disk.total)} ({disk.percent_used:.1f}%)，剩余 {human_size(disk.free)}",
         "",
-        f"可安全回收：{human_size(recoverable)}（缓存 + 已卸载应用残留）",
+        f"可安全回收：{human_size(recoverable)}（缓存 + 已卸载应用残留 + 旧版工具）",
         f"需人工审核：{human_size(review_bytes)}（运行时 / AI 模型等）",
         f"受保护数据：{human_size(protected_bytes)}（用户数据，不可删除）",
         "",
-        f"已发现 {len(apps)} 个已安装应用",
+        f"已发现 {len(apps)} 个已安装应用，{len(leftovers)} 个已卸载残留容器",
     ]
+    for warning in apfs.warnings():
+        lines.append(f"系统提示：{warning}")
     return "\n".join(lines)
 
 
@@ -73,6 +92,7 @@ def disk_scan() -> str:
     results = scan_rules(rules)
     disk = disk_info()
     snapshots = local_snapshots()
+    apfs = apfs_info(snapshots=snapshots)
 
     home = Path.home()
     project_dirs = ["www", "Developer", "Projects"]
@@ -85,7 +105,7 @@ def disk_scan() -> str:
     installed_ids = {app.bundle_id for app in apps}
     leftovers = find_leftover_data(known_bundle_ids=installed_ids)
 
-    payload = scan_payload(results, disk, artifacts, snapshots)
+    payload = scan_payload(results, disk, artifacts, snapshots, apfs=apfs)
     payload["discovered_apps"] = [
         {
             "bundle_id": a.bundle_id,
@@ -104,6 +124,8 @@ def disk_scan() -> str:
         }
         for a in leftovers
     ]
+    installers = find_installers(home=home)
+    payload["installers"] = [{"path": str(p), "bytes_used": s} for p, s in installers]
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -149,31 +171,68 @@ def disk_explain(rule_id: str) -> str:
 
 @server.tool()
 def disk_trash(rule_id: str, confirm: bool = False) -> str:
-    """将指定规则 ID 对应的目录安全移到废纸篓。
+    """将指定规则 ID 或已卸载应用 Bundle ID 安全移到废纸篓（或执行官方白名单清理命令）。
 
-    Safety checks: system path blacklist → PROTECTED rejection → owner check → path validation.
+    Safety checks: system path blacklist → PROTECTED rejection → owner & process check → path validation.
     Files go to Trash (recoverable in Finder), not permanently deleted.
 
     Args:
-        rule_id: Rule ID to clean up
+        rule_id: Rule ID (e.g. "chrome-cache", "claude-versions") or uninstalled bundle ID
         confirm: Must be True to execute (safety gate)
     """
     if not confirm:
         return (
-            f"安全确认：你确定要将 {rule_id} 移到废纸篓吗？\n"
+            f"安全确认：你确定要清理 {rule_id} 吗？\n"
             "请将 confirm 参数设为 True 来确认操作。\n"
             "文件会被移到废纸篓（不是直接删除），你可以在 Finder 中恢复。"
         )
 
-    rules = load_rules()
-    matched = find_rules(rules, [rule_id])
-    if not matched:
-        return f"错误：未找到规则 {rule_id}"
-
-    rule = matched[0]
     home = Path.home()
-    results = scan_rule(rule, home)
+    if rule_id == "claude-versions":
+        inactive = find_inactive_claude_versions(home)
+        if not inactive:
+            return "没有可清理的 Claude Code 旧版本（已保留当前激活版本）。"
+        lines = []
+        for path, size in inactive:
+            try:
+                move_to_trash(path)
+                lines.append(f"已移到废纸篓：{path} ({human_size(size)})")
+            except TrashError as error:
+                lines.append(f"操作失败：{error}")
+        return "\n".join(lines)
 
+    rules = load_rules()
+    by_id = {r.id: r for r in rules}
+    if rule_id not in by_id:
+        apps = discover_apps(home=home)
+        installed_ids = {app.bundle_id for app in apps}
+        leftovers = find_leftover_data(home=home, known_bundle_ids=installed_ids)
+        matched_leftover = [a for a in leftovers if a.bundle_id.lower() == rule_id.lower()]
+        if not matched_leftover:
+            return f"错误：未找到规则或已卸载残留 {rule_id}"
+        lines = []
+        for path, size in matched_leftover[0].data_paths:
+            safe, reason = is_safe_leftover_to_trash(path, matched_leftover[0].bundle_id, installed_ids, home=home)
+            if not safe:
+                lines.append(f"拒绝：{reason}")
+                continue
+            try:
+                move_to_trash(path)
+                lines.append(f"已移到废纸篓：{path} ({human_size(size)})")
+            except TrashError as error:
+                lines.append(f"操作失败：{error}")
+        return "\n".join(lines)
+
+    rule = by_id[rule_id]
+    if rule_id in SAFE_VENDOR_COMMANDS:
+        ok, msg = run_vendor_cleanup(rule_id)
+        if ok:
+            record_history(
+                action="mcp-trash", target=rule_id, bytes_freed=0, method="vendor", detail=msg
+            )
+        return msg if ok else f"操作失败：{msg}"
+
+    results = scan_rule(rule, home)
     if not results:
         return f"错误：规则 {rule_id} 没有找到对应路径"
 
@@ -190,6 +249,13 @@ def disk_trash(rule_id: str, confirm: bool = False) -> str:
 
         try:
             move_to_trash(result.path)
+            record_history(
+                action="mcp-trash",
+                target=rule_id,
+                bytes_freed=result.stats.bytes_used,
+                method="trash",
+                detail=str(result.path),
+            )
             output_lines.append(
                 f"已移到废纸篓：{result.path} ({human_size(result.stats.bytes_used)})\n"
                 "请在 Finder 中确认后清空废纸篓以释放空间。"
@@ -204,10 +270,15 @@ def disk_trash(rule_id: str, confirm: bool = False) -> str:
 def disk_top_cleanup() -> str:
     """列出当前最值得清理的条目 Top 10，按可回收空间从大到小排序。
 
-    Only includes SAFE items and uninstalled app leftovers. Never includes PROTECTED data.
+    Only includes SAFE items, uninstalled app leftovers, and inactive Claude versions.
+    Never includes PROTECTED data.
     """
     rules = load_rules()
     results = scan_rules(rules)
+    apps = discover_apps()
+    installed_ids = {app.bundle_id for app in apps}
+    leftovers = find_leftover_data(known_bundle_ids=installed_ids)
+    inactive_claude = find_inactive_claude_versions()
 
     suggestions = []
     for item in results:
@@ -230,6 +301,25 @@ def disk_top_cleanup() -> str:
                 item.rule.manual_action or f"diskwhy trash {item.rule.id}",
             ))
 
+    for app in leftovers:
+        if app.total_bytes > 0:
+            suggestions.append((
+                app.total_bytes,
+                app.bundle_id,
+                "已卸载应用沙盒残留，可安全清理",
+                f"diskwhy trash {app.bundle_id}",
+            ))
+
+    if inactive_claude:
+        old_bytes = sum(size for _, size in inactive_claude)
+        if old_bytes > 0:
+            suggestions.append((
+                old_bytes,
+                "claude-versions",
+                f"Claude Code {len(inactive_claude)} 个旧版本（保留当前版）",
+                "diskwhy trash claude-versions",
+            ))
+
     suggestions.sort(key=lambda x: -x[0])
     if not suggestions:
         return "当前没有可安全清理的条目。"
@@ -238,11 +328,27 @@ def disk_top_cleanup() -> str:
     total = 0
     for size, rule_id, reason, action in suggestions[:10]:
         total += size
-        lines.append(f"  {human_size(size):>10}  {rule_id:<24} {reason}")
+        lines.append(f"  {human_size(size):>10}  {rule_id:<28} {reason}")
         lines.append(f"             操作：{action}")
 
     lines.append(f"\n预计可回收：{human_size(total)}")
     lines.append("\n使用 disk_trash(rule_id, confirm=True) 执行清理。")
+    return "\n".join(lines)
+
+
+@server.tool()
+def disk_history(limit: int = 20) -> str:
+    """查看最近的 DiskWhy 清理历史与累计释放空间。"""
+    entries = load_history(limit=limit)
+    if not entries:
+        return "暂无清理历史记录。"
+    total = sum(int(e.get("bytes_freed", 0)) for e in entries)
+    lines = [f"最近 {len(entries)} 条清理记录（累计 {human_size(total)}）：\n"]
+    for e in entries:
+        lines.append(
+            f"  {e.get('timestamp', '')}  [{e.get('action', '')}] "
+            f"{human_size(int(e.get('bytes_freed', 0))):>10}  {e.get('target', '')}  {e.get('detail', '')}"
+        )
     return "\n".join(lines)
 
 
